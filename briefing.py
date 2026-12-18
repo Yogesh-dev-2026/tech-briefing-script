@@ -3,13 +3,21 @@
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from urllib.error import URLError
 from urllib.request import urlopen
 
 API_BASE = "https://hacker-news.firebaseio.com/v0"
-TIMEOUT_SECONDS = 10
+TIMEOUT_SECONDS = 3
+CACHE_TTL_SECONDS = 60
+MAX_STORY_WORKERS = 5
+
+_story_cache = {}
+_story_cache_lock = Lock()
 
 
 def fetch_json(url):
@@ -18,15 +26,33 @@ def fetch_json(url):
 
 
 def fetch_top_stories(limit=5):
-    story_ids = fetch_json(f"{API_BASE}/topstories.json")[:limit]
-    return [
-        story
-        for story in (
-            fetch_json(f"{API_BASE}/item/{story_id}.json")
-            for story_id in story_ids
-        )
-        if story
-    ]
+    now = monotonic()
+    with _story_cache_lock:
+        cached = _story_cache.get(limit)
+        if cached and now - cached[0] < CACHE_TTL_SECONDS:
+            return list(cached[1])
+
+    try:
+        story_ids = fetch_json(f"{API_BASE}/topstories.json")[:limit]
+        worker_count = max(1, min(MAX_STORY_WORKERS, len(story_ids)))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            stories = list(
+                executor.map(
+                    lambda story_id: fetch_json(f"{API_BASE}/item/{story_id}.json"),
+                    story_ids,
+                )
+            )
+        stories = [story for story in stories if story]
+    except (URLError, TimeoutError, json.JSONDecodeError):
+        with _story_cache_lock:
+            cached = _story_cache.get(limit)
+            if cached:
+                return list(cached[1])
+        raise
+
+    with _story_cache_lock:
+        _story_cache[limit] = (monotonic(), stories)
+    return list(stories)
 
 
 def main():
